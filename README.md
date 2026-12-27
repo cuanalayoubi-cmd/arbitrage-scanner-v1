@@ -31,10 +31,12 @@ The UI refresh interval is 30 seconds. Provider polling is intentionally 30 minu
 
 ## Legal/operator allowlist
 `operator_allowlist.json` is intentionally empty. Add bookmaker keys only after independently verifying:
-- the operator is licensed for the relevant jurisdiction;
-- account eligibility and geolocation access are permitted for the user's actual physical location;
+- the operator is currently licensed for the user's actual physical jurisdiction;
+- the user's own account is eligible at their actual physical location (residence alone is insufficient);
 - the account belongs to the user;
 - both operators use matching market and settlement rules (including overtime/draw treatment).
+
+The bookmaker key must be present in all three lists: `allowed_bookmakers`, `eligibility_verified`, and `settlement_verified`. All three lists are intentionally empty by default. Never add an operator based only on feed availability or odds presence.
 
 Even when a bookmaker is allowlisted, the app still labels a candidate unverified unless the update timestamps are within the configured gap and both bookmaker keys are in the settlement-verified list. The timestamps do not prove that the prices were simultaneously executable. Treat all output as paper research only.
 
@@ -42,5 +44,5 @@ Even when a bookmaker is allowlisted, the app still labels a candidate unverifie
 - API bookmaker catalogue and country availability need separate legal verification.
 - Settlement rules are not supplied/verified by this app.
 - A 30-second screen refresh does not mean the underlying odds are 30 seconds fresh.
-- Darts and table-tennis feeds are not available in the provider's published sport list at the time this prototype was prepared.
+- Darts and table-tennis are detected dynamically only if the provider publishes active sport keys for them; otherwise they remain unsupported and no matches are fabricated.
 - Event matching uses provider event IDs within a single sport feed.

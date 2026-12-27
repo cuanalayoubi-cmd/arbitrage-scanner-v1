@@ -192,14 +192,21 @@ with st.sidebar:
         fetch_odds.clear()
         st.rerun()
 
-st.subheader("Veri kapsamı")
+st.subheader("Dört spor dalı")
 scope_cols = st.columns(4)
+sport_notes = {
+    "Basketball": "The Odds API kataloğunda aktif ligler",
+    "Tennis": "The Odds API kataloğunda aktif ligler",
+    "Darts": "Ek veri sağlayıcısı gerekli",
+    "Table tennis": "Ek veri sağlayıcısı gerekli"
+}
 for col, cat in zip(scope_cols, categories):
     supported = len(categories[cat])
-    col.metric(cat, f"{supported} aktif lig" if supported else "Kapsam yok")
+    col.metric(cat, f"{supported} aktif lig" if supported else "Şu an veri yok")
+    col.caption(sport_notes[cat])
 
 if not selected_keys:
-    st.info("Henüz desteklenen bir basketbol veya tenis ligi seçilmedi.")
+    st.warning("Basketbol ve tenis için seçili aktif lig bulunamadı. Dart ve masa tenisi için mevcut veri sağlayıcısı destek sunmuyor; bu iki dalı eklemek için ayrı bir odds API bağlantısı ve anahtarı gerekiyor.")
     st.stop()
 
 all_rows, errors, quota = [], [], []

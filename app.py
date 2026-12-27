@@ -217,6 +217,7 @@ with st.spinner("Seçilen sporların canlı ve yaklaşan maçları alınıyor...
             upcoming = fetch_fixtures(API_KEY, sport["sportId"], start_iso, end_iso, 0)
             if isinstance(upcoming, dict):
                 upcoming = upcoming.get("fixtures", [])
+            time.sleep(0.55)
             live = fetch_fixtures(API_KEY, sport["sportId"], live_from, live_to, 1)
             if isinstance(live, dict):
                 live = live.get("fixtures", [])
@@ -304,20 +305,20 @@ with upcoming_tab:
 with arb_tab:
     st.caption("Yalnızca kâğıt üstü; yasal uygunluk ve sonuçlandırma kontrolleri olmadan işlem yapılmaz.")
     st.subheader("Arbitraj tarama sonuçları")
-if not rows:
-    st.info("Bu taramada %1 veya üzeri, taze ve iki taraflı piyasa koşullarını karşılayan bir eşleşme bulunamadı. Operatör listesi boşsa sonuçlar bilerek gösterilmez.")
-else:
-    rows.sort(key=lambda x: x["return"], reverse=True)
-    st.metric("Kâğıt üstü eşleşme", len(rows))
-    for row in rows:
-        with st.container(border=True):
-            st.markdown(f'**{row["event"]}** · {row["sport"]} · {row["tournament"]}')
-            st.caption(f'{row["market"]} ({row["period"]}) · Başlangıç: {row["start"]}')
-            st.write(f'{row["a_name"]}: **{row["a_price"]:.3f}** — {row["a_book"]} · bookmaker güncellemesi: {row["a_time"]}')
-            st.write(f'{row["b_name"]}: **{row["b_price"]:.3f}** — {row["b_book"]} · bookmaker güncellemesi: {row["b_time"]}')
-            st.write(f'Teorik getiri: **%{row["return"]:.2f}** · fiyat zaman farkı: {row["gap"]:.1f} sn')
-            st.warning("Yalnızca kâğıt üstü analiz. Zaman damgaları aynı anda fiyat kabul edildiğini kanıtlamaz; bahis için kullanmayın.")
-
+    if not rows:
+        st.info("Bu taramada %1 veya üzeri, taze ve iki taraflı piyasa koşullarını karşılayan bir eşleşme bulunamadı. Operatör listesi boşsa sonuçlar bilerek gösterilmez.")
+    else:
+        rows.sort(key=lambda x: x["return"], reverse=True)
+        st.metric("Kâğıt üstü eşleşme", len(rows))
+        for row in rows:
+            with st.container(border=True):
+                st.markdown(f'**{row["event"]}** · {row["sport"]} · {row["tournament"]}')
+                st.caption(f'{row["market"]} ({row["period"]}) · Başlangıç: {row["start"]}')
+                st.write(f'{row["a_name"]}: **{row["a_price"]:.3f}** — {row["a_book"]} · bookmaker güncellemesi: {row["a_time"]}')
+                st.write(f'{row["b_name"]}: **{row["b_price"]:.3f}** — {row["b_book"]} · bookmaker güncellemesi: {row["b_time"]}')
+                st.write(f'Teorik getiri: **%{row["return"]:.2f}** · fiyat zaman farkı: {row["gap"]:.1f} sn')
+                st.warning("Yalnızca kâğıt üstü analiz. Zaman damgaları aynı anda fiyat kabul edildiğini kanıtlamaz; bahis için kullanmayın.")
+    
 with st.expander("Kapsam ve güvenlik"):
     st.write("Sporlar OddsPapi /v4/sports kataloğundan otomatik alınır. Yalnızca iki sonuçlu, maç sonucu (moneyline/winner) piyasaları taranır; beraberlik içeren üç sonuçlu 1X2 piyasaları ve oyuncu bahisleri dışarıda bırakılır.")
     st.write("Operatörler sadece operator_allowlist.json dosyasındaki üç listenin kesişimindeyse değerlendirilir. Feed'de görünmek Hollanda'da veya fiziksel bulunduğun başka bir ülkede lisans/hesap uygunluğu anlamına gelmez.")

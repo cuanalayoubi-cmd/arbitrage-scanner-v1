@@ -1,250 +1,278 @@
-import os, json, time, math, requests, streamlit as st
-from dotenv import load_dotenv
-from datetime import datetime, timezone
+import os, json, time, requests, streamlit as st
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from dotenv import load_dotenv
 from streamlit_autorefresh import st_autorefresh
 
 APP_DIR = Path(__file__).parent
 load_dotenv(APP_DIR / ".env")
-API_BASE = "https://api.the-odds-api.com/v4"
-API_KEY = os.getenv("ODDS_API_KEY", "").strip()
-REGION = os.getenv("ODDS_REGION", "eu").strip()
-POLL_SECONDS = int(os.getenv("API_POLL_SECONDS", "1800"))  # provider polling; NOT the UI refresh
-UI_REFRESH_MS = 30_000
-MIN_ARB = float(os.getenv("MIN_ARB_PERCENT", "1.0"))
-MAX_UPDATE_GAP = int(os.getenv("MAX_BOOKMAKER_UPDATE_GAP_SECONDS", "30"))
+BASE = "https://api.oddspapi.io/v4"
+POLL_MINUTES = int(os.getenv("ODDSPAPI_CACHE_MINUTES", "15"))
 MAX_ODDS_AGE = int(os.getenv("MAX_ODDS_AGE_SECONDS", "180"))
+MAX_UPDATE_GAP = int(os.getenv("MAX_BOOKMAKER_UPDATE_GAP_SECONDS", "30"))
+MIN_ARB = float(os.getenv("MIN_ARB_PERCENT", "1.0"))
+MAX_FIXTURES = int(os.getenv("MAX_FIXTURES_PER_SCAN", "30"))
 
-st.set_page_config(page_title="Arbitrage Scanner v1", page_icon="📊", layout="wide")
-st_autorefresh(interval=UI_REFRESH_MS, key="ui_refresh")
+st.set_page_config(page_title="Arbitrage Scanner", page_icon="📊", layout="wide")
+
+def get_secret(name, default=""):
+    try:
+        value = st.secrets.get(name, default)
+        if value:
+            return str(value).strip()
+    except Exception:
+        pass
+    return os.getenv(name, default).strip()
+
+API_KEY = get_secret("ODDSPAPI_API_KEY") or get_secret("ODDSPAPI_KEY")
+if not API_KEY:
+    st.title("📊 Arbitrage Scanner")
+    st.error("OddsPapi API anahtarı henüz Streamlit Secrets'e eklenmemiş.")
+    st.markdown("Streamlit Cloud → uygulaman → **Settings → Secrets** bölümüne şu satırı ekle:")
+    st.code('ODDSPAPI_API_KEY = "BURAYA_KENDİ_API_ANAHTARIN"')
+    st.info("Anahtarı GitHub'a, koda veya sohbet mesajına yazma. Kaydettikten sonra uygulama otomatik yeniden başlar.")
+    st.stop()
 
 def load_allowlist():
-    p = APP_DIR / "operator_allowlist.json"
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads((APP_DIR / "operator_allowlist.json").read_text(encoding="utf-8"))
     except Exception:
         return {"allowed_bookmakers": [], "eligibility_verified": [], "settlement_verified": []}
 
 ALLOW = load_allowlist()
-ALLOWED = {x.lower() for x in ALLOW.get("allowed_bookmakers", [])}
-ELIGIBILITY_VERIFIED = {x.lower() for x in ALLOW.get("eligibility_verified", [])}
-SETTLEMENT_VERIFIED = {x.lower() for x in ALLOW.get("settlement_verified", [])}
-PRECHECKED_BOOKMAKERS = ALLOWED & ELIGIBILITY_VERIFIED & SETTLEMENT_VERIFIED
+ALLOWED = {str(x).lower() for x in ALLOW.get("allowed_bookmakers", [])}
+ELIGIBLE = {str(x).lower() for x in ALLOW.get("eligibility_verified", [])}
+SETTLED = {str(x).lower() for x in ALLOW.get("settlement_verified", [])}
+APPROVED = ALLOWED & ELIGIBLE & SETTLED
 
-@st.cache_data(ttl=12*60*60, show_spinner=False)
-def fetch_sports(api_key):
-    r = requests.get(f"{API_BASE}/sports", params={"apiKey": api_key}, timeout=20)
-    r.raise_for_status()
-    return r.json()
+def api_get(path, params=None):
+    query = dict(params or {})
+    query["apiKey"] = API_KEY
+    response = requests.get(f"{BASE}/{path.lstrip('/')}", params=query, timeout=35)
+    if response.status_code == 429:
+        try:
+            err = response.json().get("error", {})
+            raise RuntimeError(f"OddsPapi istek sınırı/kota: {err}")
+        except ValueError:
+            raise RuntimeError("OddsPapi istek sınırı/kota (429).")
+    response.raise_for_status()
+    return response.json()
 
-@st.cache_data(ttl=POLL_SECONDS, show_spinner=False)
-def fetch_odds(api_key, sport_key, region):
-    r = requests.get(
-        f"{API_BASE}/sports/{sport_key}/odds",
-        params={"apiKey": api_key, "regions": region, "markets": "h2h",
-                "oddsFormat": "decimal", "dateFormat": "iso"},
-        timeout=25
-    )
-    remaining = r.headers.get("x-requests-remaining", "unknown")
-    used = r.headers.get("x-requests-used", "unknown")
-    r.raise_for_status()
-    return {"events": r.json(), "remaining": remaining, "used": used,
-            "retrieved_at": datetime.now(timezone.utc).isoformat()}
+@st.cache_data(ttl=24*60*60, show_spinner=False)
+def fetch_sports(_key):
+    return api_get("sports", {"language": "en"})
 
-def arb_return(o1, o2):
-    s = (1.0/o1) + (1.0/o2)
-    return (1.0/s - 1.0) * 100.0
+@st.cache_data(ttl=24*60*60, show_spinner=False)
+def fetch_markets(_key, sport_id):
+    return api_get("markets", {"sportId": int(sport_id), "language": "en"})
 
-def find_candidates(events, sport_key):
+@st.cache_data(ttl=10*60, show_spinner=False)
+def fetch_fixtures(_key, sport_id, start_iso, end_iso):
+    return api_get("fixtures", {"sportId": int(sport_id), "from": start_iso,
+                                "to": end_iso, "statusId": 0, "hasOdds": "true",
+                                "language": "en"})
+
+@st.cache_data(ttl=POLL_MINUTES*60, show_spinner=False)
+def fetch_fixture_odds(_key, fixture_id):
+    return api_get("odds", {"fixtureId": fixture_id, "language": "en", "verbosity": 3})
+
+def arb_return(a, b):
+    inv = (1.0 / a) + (1.0 / b)
+    return (1.0 / inv - 1.0) * 100.0
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def candidate_rows(fixture, markets_catalogue):
     rows = []
-    for ev in events:
-        outcomes = {}
-        for bm in ev.get("bookmakers", []):
-            bm_key = str(bm.get("key", "")).lower()
-            if not bm_key or bm_key not in PRECHECKED_BOOKMAKERS:
-                continue
-            bm_title = bm.get("title", bm_key)
-            for market in bm.get("markets", []):
-                if market.get("key") != "h2h":
-                    continue
-                outs = market.get("outcomes", [])
-                # Only true two-way moneyline markets. Draw/3-way markets are excluded.
-                if len(outs) != 2:
-                    continue
-                m_updated = market.get("last_update") or bm.get("last_update")
-                for out in outs:
-                    try:
-                        price = float(out["price"])
-                    except Exception:
-                        continue
-                    if price <= 1.0:
-                        continue
-                    outcomes.setdefault(out.get("name", ""), []).append({
-                        "price": price, "bookmaker": bm_title, "bookmaker_key": bm_key,
-                        "last_update": m_updated
-                    })
-        names = list(outcomes.keys())
-        if len(names) != 2:
+    market_map = {str(m.get("marketId")): m for m in markets_catalogue}
+    odds = fixture.get("bookmakerOdds") or {}
+    event = f'{fixture.get("participant1Name","")} vs {fixture.get("participant2Name","")}'
+    for market_id, meta in market_map.items():
+        mtype = str(meta.get("marketType", "")).lower()
+        period = str(meta.get("period", "")).lower()
+        # Only full-match two-way winner markets. Excludes 1X2 draws and props.
+        if mtype not in ("moneyline", "matchwinner", "winner", "1x2"):
             continue
-        a, b = names
-        best_a = max(outcomes[a], key=lambda x: x["price"])
-        best_b = max(outcomes[b], key=lambda x: x["price"])
-        if best_a["bookmaker_key"] == best_b["bookmaker_key"]:
-            # Try next-best distinct bookmaker pair.
-            pairs = []
-            for oa in outcomes[a]:
-                for ob in outcomes[b]:
-                    if oa["bookmaker_key"] != ob["bookmaker_key"]:
-                        pairs.append((oa, ob))
-            if not pairs:
-                continue
-            best_a, best_b = max(pairs, key=lambda p: arb_return(p[0]["price"], p[1]["price"]))
-        if best_a["bookmaker_key"] == best_b["bookmaker_key"]:
+        if period not in ("result", "fulltime"):
             continue
-        ret = arb_return(best_a["price"], best_b["price"])
+        if meta.get("playerProp") is True:
+            continue
+        outcomes_meta = meta.get("outcomes") or []
+        if len(outcomes_meta) != 2:
+            continue
+        outcome_ids = [str(x.get("outcomeId")) for x in outcomes_meta]
+        if len(set(outcome_ids)) != 2:
+            continue
+        prices = {oid: [] for oid in outcome_ids}
+        for book_key, book in odds.items():
+            bk = str(book_key).lower()
+            if bk not in APPROVED or not book.get("bookmakerIsActive", False) or book.get("suspended", False):
+                continue
+            market = (book.get("markets") or {}).get(market_id)
+            if not market or not market.get("marketActive", False):
+                continue
+            out_map = market.get("outcomes") or {}
+            for oid in outcome_ids:
+                outcome = out_map.get(oid) or {}
+                player = (outcome.get("players") or {}).get("0") or {}
+                if not player.get("active", False):
+                    continue
+                try:
+                    price = float(player.get("price", 0))
+                except (TypeError, ValueError):
+                    continue
+                if price <= 1:
+                    continue
+                stamp = player.get("bookmakerChangedAt") or player.get("changedAt")
+                prices[oid].append({"price": price, "book": book_key, "stamp": stamp,
+                                    "observed": player.get("changedAt")})
+        a_id, b_id = outcome_ids
+        pairs = []
+        for a in prices[a_id]:
+            for b in prices[b_id]:
+                if a["book"].lower() == b["book"].lower():
+                    continue
+                ta, tb = parse_dt(a["stamp"]), parse_dt(b["stamp"])
+                oa, ob = parse_dt(a["observed"]), parse_dt(b["observed"])
+                if not ta or not tb or not oa or not ob:
+                    continue
+                now = datetime.now(timezone.utc)
+                age_a = (now - oa).total_seconds()
+                age_b = (now - ob).total_seconds()
+                gap = abs((ta - tb).total_seconds())
+                if age_a < 0 or age_b < 0 or age_a > MAX_ODDS_AGE or age_b > MAX_ODDS_AGE:
+                    continue
+                if gap > MAX_UPDATE_GAP:
+                    continue
+                pairs.append((a, b, gap))
+        if not pairs:
+            continue
+        best = max(pairs, key=lambda p: arb_return(p[0]["price"], p[1]["price"]))
+        ret = arb_return(best[0]["price"], best[1]["price"])
         if ret < MIN_ARB:
             continue
-        ta, tb = best_a.get("last_update"), best_b.get("last_update")
-        gap = None
-        if ta and tb:
-            try:
-                da = datetime.fromisoformat(ta.replace("Z", "+00:00"))
-                db = datetime.fromisoformat(tb.replace("Z", "+00:00"))
-                gap = abs((da-db).total_seconds())
-            except Exception:
-                pass
-        now_utc = datetime.now(timezone.utc)
-        ages = []
-        for stamp in (ta, tb):
-            try:
-                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                ages.append(max(0.0, (now_utc - dt).total_seconds()))
-            except Exception:
-                ages.append(float("inf"))
-        fresh_pair = (gap is not None and gap <= MAX_UPDATE_GAP
-                      and all(age <= MAX_ODDS_AGE for age in ages))
-        both_prechecked = (best_a["bookmaker_key"] in PRECHECKED_BOOKMAKERS
-                           and best_b["bookmaker_key"] in PRECHECKED_BOOKMAKERS)
-        verified = fresh_pair and both_prechecked
-        if not verified:
-            continue
+        names = {str(x.get("outcomeId")): x.get("outcomeName", str(x.get("outcomeId"))) for x in outcomes_meta}
         rows.append({
-            "sport_key": sport_key, "event": f'{ev.get("home_team","")} vs {ev.get("away_team","")}',
-            "commence_time": ev.get("commence_time", ""),
-            "outcome_a": a, "odd_a": best_a["price"], "book_a": best_a["bookmaker"],
-            "key_a": best_a["bookmaker_key"], "time_a": ta or "missing",
-            "outcome_b": b, "odd_b": best_b["price"], "book_b": best_b["bookmaker"],
-            "key_b": best_b["bookmaker_key"], "time_b": tb or "missing",
-            "update_gap": gap, "return": ret, "verified": verified,
-            "status": "PRECHECKS PASSED — PAPER ONLY, NOT ACTIONABLE"
+            "sport": fixture.get("sportName", ""), "tournament": fixture.get("tournamentName", ""),
+            "event": event, "start": fixture.get("startTime", ""),
+            "market": meta.get("marketName", mtype), "period": period,
+            "a_name": names.get(a_id, a_id), "a_price": best[0]["price"], "a_book": best[0]["book"],
+            "a_time": best[0]["stamp"], "b_name": names.get(b_id, b_id),
+            "b_price": best[1]["price"], "b_book": best[1]["book"], "b_time": best[1]["stamp"],
+            "gap": best[2], "return": ret
         })
     return rows
 
-st.title("📊 Arbitrage Scanner v1")
-st.caption("Paper-only • Moneyline (h2h) • 4 sport categories • UI refresh 30 sec")
-c1, c2, c3 = st.columns(3)
-c1.metric("Minimum theoretical return", f"{MIN_ARB:.2f}%")
-c2.metric("UI refresh", "30 seconds")
-c3.metric("Provider polling", f"{POLL_SECONDS//60} minutes")
-
-st.warning("This is a research prototype, not a betting service. It never places bets. A displayed price difference is not proof of legal availability or guaranteed execution.")
-
-if not API_KEY:
-    st.error("API key not configured.")
-    st.markdown("1. Create a key at [The Odds API](https://the-odds-api.com/).  2. Copy `.env.example` to `.env`.  3. Put your key in `ODDS_API_KEY`.  4. Restart the app.")
-    st.stop()
+st.title("📊 Arbitrage Scanner")
+st.caption("OddsPapi v4 • Paper-only • Maç kazananı (iki sonuçlu) • Otomatik spor kataloğu")
+st.warning("Bu araç yalnızca araştırma prototipidir. Bahis yapmaz. Oran akışı, operatörün bulunduğun ülkede yasal olduğunu veya fiyatın hesabında kabul edileceğini kanıtlamaz.")
+if not APPROVED:
+    st.info("Operatör güvenlik listeleri şu anda boş. Bu nedenle oranlar alınsa bile arbitraj adayı gösterilmeyecek. Yalnızca gerçek konum ve hesap uygunluğu ile aynı sonuçlandırma kuralları doğrulanmış operatörler eklenebilir.")
 
 try:
     sports = fetch_sports(API_KEY)
-except Exception as e:
-    st.error(f"Could not load sports catalogue: {e}")
+except Exception as exc:
+    st.error(f"OddsPapi spor kataloğu alınamadı: {exc}")
     st.stop()
 
-basketball = [s for s in sports if s.get("active") and s.get("group","").lower() == "basketball" and not s.get("has_outrights")]
-tennis = [s for s in sports if s.get("active") and s.get("group","").lower() == "tennis" and not s.get("has_outrights")]
-darts = [s for s in sports if s.get("active") and "darts" in " ".join([s.get("group",""),s.get("title",""),s.get("key","")]).lower() and not s.get("has_outrights")]
-table_tennis = [s for s in sports if s.get("active") and ("table tennis" in " ".join([s.get("group",""),s.get("title",""),s.get("key","")]).lower() or "table_tennis" in s.get("key","").lower()) and not s.get("has_outrights")]
-categories = {
-    "Basketball": basketball,
-    "Tennis": tennis,
-    "Darts": darts,
-    "Table tennis": table_tennis
-}
-
+sports = sorted(sports, key=lambda x: x.get("sportName", ""))
+sport_by_name = {f'{s.get("sportName")} (ID {s.get("sportId")})': s for s in sports}
+preferred = ["Soccer", "Basketball", "Tennis", "Table Tennis", "Darts", "Ice Hockey", "Baseball", "Esports", "Volleyball", "Handball", "MMA", "Boxing", "American Football", "Cricket", "Rugby"]
+defaults = [label for label, item in sport_by_name.items() if item.get("sportName") in preferred]
 with st.sidebar:
     st.header("Tarama ayarları")
-    selected_categories = st.multiselect("Spor kategorileri", list(categories.keys()),
-                                         default=["Basketball", "Tennis", "Darts", "Table tennis"])
-    selected_keys = []
-    for cat in selected_categories:
-        options = categories[cat]
-        if options:
-            chosen = st.multiselect(f"{cat} ligleri", options,
-                                    default=options, format_func=lambda x: x.get("title", x["key"]),
-                                    key=f"select_{cat}")
-            selected_keys.extend([x["key"] for x in chosen])
-        else:
-            st.caption(f"{cat}: Bu sağlayıcının mevcut resmî spor kataloğunda listelenmiyor.")
-    st.caption(f"API veri bölgesi: {REGION.upper()} • Market: h2h")
-    st.caption("Veri bölgesi, Hollanda'da lisans veya fiziksel konum uygunluğunu kanıtlamaz.")
-    st.caption(f"Yalnızca üç manuel izin listesindeki operatörler taranır. Azami oran yaşı: {MAX_ODDS_AGE} saniye.")
-    if st.button("Oranları şimdi yenile"):
-        fetch_odds.clear()
+    selected_labels = st.multiselect("Sporlar", list(sport_by_name.keys()), default=defaults)
+    st.caption("İstek kotasını korumak için seçili spor başına maçlar sınırlanır.")
+    max_per_sport = st.slider("Spor başına en fazla maç", 1, 10, 3)
+    hours_ahead = st.selectbox("Maç aralığı", [12, 24, 36, 47], index=2, format_func=lambda x: f"Önümüzdeki {x} saat")
+    st.caption(f"Minimum teorik getiri: %{MIN_ARB:.2f} • Oran azami yaşı: {MAX_ODDS_AGE} sn")
+    if st.button("Verileri şimdi yenile"):
+        fetch_fixtures.clear()
+        fetch_fixture_odds.clear()
         st.rerun()
 
-st.subheader("Dört spor dalı")
-scope_cols = st.columns(4)
-sport_notes = {
-    "Basketball": "The Odds API kataloğunda aktif ligler",
-    "Tennis": "The Odds API kataloğunda aktif ligler",
-    "Darts": "Ek veri sağlayıcısı gerekli",
-    "Table tennis": "Ek veri sağlayıcısı gerekli"
-}
-for col, cat in zip(scope_cols, categories):
-    supported = len(categories[cat])
-    col.metric(cat, f"{supported} aktif lig" if supported else "Şu an veri yok")
-    col.caption(sport_notes[cat])
-
-if not selected_keys:
-    st.warning("Basketbol ve tenis için seçili aktif lig bulunamadı. Dart ve masa tenisi için mevcut veri sağlayıcısı destek sunmuyor; bu iki dalı eklemek için ayrı bir odds API bağlantısı ve anahtarı gerekiyor.")
+st.metric("API kataloğundaki spor", len(sports))
+st.write("Seçili spor:", len(selected_labels), "• İstek başına maç sınırı:", max_per_sport)
+if not selected_labels:
+    st.info("Tarama için en az bir spor seç.")
     st.stop()
 
-all_rows, errors, quota = [], [], []
-progress = st.progress(0)
-for i, key in enumerate(dict.fromkeys(selected_keys)):
+now = datetime.now(timezone.utc)
+start_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+end_iso = (now + timedelta(hours=hours_ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
+fixtures_to_check = []
+errors = []
+with st.spinner("Seçilen sporların maçları alınıyor..."):
+    for label in selected_labels:
+        sport = sport_by_name[label]
+        try:
+            fs = fetch_fixtures(API_KEY, sport["sportId"], start_iso, end_iso)
+            if isinstance(fs, dict):
+                fs = fs.get("fixtures", [])
+            for f in fs or []:
+                if f.get("hasOdds") and int(f.get("statusId", -1)) == 0:
+                    f["sportName"] = sport.get("sportName", "")
+                    fixtures_to_check.append(f)
+        except Exception as exc:
+            errors.append(f'{sport.get("sportName")}: {exc}')
+
+# Keep the closest fixtures first and cap requests to control the account quota.
+fixtures_to_check.sort(key=lambda f: f.get("startTime", ""))
+limited = []
+counts = {}
+for f in fixtures_to_check:
+    sid = f.get("sportId")
+    if counts.get(sid, 0) < max_per_sport and len(limited) < MAX_FIXTURES:
+        limited.append(f)
+        counts[sid] = counts.get(sid, 0) + 1
+
+st.caption(f"OddsPapi'den bulunan maç: {len(fixtures_to_check)} • Bu taramada oranı istenecek maç: {len(limited)} (üst sınır {MAX_FIXTURES})")
+rows = []
+progress = st.progress(0) if limited else None
+for i, fixture in enumerate(limited):
     try:
-        result = fetch_odds(API_KEY, key, REGION)
-        quota.append((key, result["remaining"], result["used"], result["retrieved_at"]))
-        all_rows.extend(find_candidates(result["events"], key))
-    except Exception as e:
-        errors.append(f"{key}: {e}")
-    progress.progress((i+1)/len(set(selected_keys)))
-progress.empty()
+        catalogue = fetch_markets(API_KEY, fixture["sportId"])
+        odds_fixture = fetch_fixture_odds(API_KEY, fixture["fixtureId"])
+        if isinstance(odds_fixture, list):
+            odds_fixture = odds_fixture[0] if odds_fixture else {}
+        # API odds response includes the event metadata and bookmakerOdds.
+        rows.extend(candidate_rows(odds_fixture, catalogue or []))
+    except Exception as exc:
+        errors.append(f'{fixture.get("fixtureId")}: {exc}')
+    if progress:
+        progress.progress((i + 1) / len(limited))
+if progress:
+    progress.empty()
 
 if errors:
     with st.expander("Veri alma hataları"):
-        for err in errors: st.write(err)
+        for err in errors:
+            st.write(err)
 
 st.subheader("Arbitraj tarama sonuçları")
-if not all_rows:
-    st.info("Şu an seçilen liglerde %1 veya üzeri teorik eşleşme bulunamadı. Bu, tüm piyasada fırsat olmadığı anlamına gelmez; yalnızca bu veri kapsamındaki sonuçtur.")
+if not rows:
+    st.info("Bu taramada %1 veya üzeri, taze ve iki taraflı piyasa koşullarını karşılayan bir eşleşme bulunamadı. Operatör listesi boşsa sonuçlar bilerek gösterilmez.")
 else:
-    all_rows.sort(key=lambda x: x["return"], reverse=True)
-    st.metric("Teorik eşleşme", len(all_rows))
-    for row in all_rows:
+    rows.sort(key=lambda x: x["return"], reverse=True)
+    st.metric("Kâğıt üstü eşleşme", len(rows))
+    for row in rows:
         with st.container(border=True):
-            st.markdown(f"**{row['event']}**  ·  `{row['sport_key']}`")
-            st.write(f"{row['outcome_a']}: **{row['odd_a']:.3f}** — {row['book_a']}  |  güncelleme: {row['time_a']}")
-            st.write(f"{row['outcome_b']}: **{row['odd_b']:.3f}** — {row['book_b']}  |  güncelleme: {row['time_b']}")
-            st.write(f"Teorik getiri: **{row['return']:.2f}%**  |  iki fiyat arası güncelleme farkı: {row['update_gap'] if row['update_gap'] is not None else 'bilinmiyor'} sn")
-            st.warning(row["status"])
-            st.caption("Bu yalnızca ön kontrolleri geçen kâğıt üstü bir eşleşmedir. API zaman damgaları aynı anda fiyat kabul edildiğini kanıtlamaz; canlı hesap erişimi, konum uygunluğu ve kurallar ayrıca doğrulanmalıdır. Bahis için kullanmayın.")
+            st.markdown(f'**{row["event"]}** · {row["sport"]} · {row["tournament"]}')
+            st.caption(f'{row["market"]} ({row["period"]}) · Başlangıç: {row["start"]}')
+            st.write(f'{row["a_name"]}: **{row["a_price"]:.3f}** — {row["a_book"]} · bookmaker güncellemesi: {row["a_time"]}')
+            st.write(f'{row["b_name"]}: **{row["b_price"]:.3f}** — {row["b_book"]} · bookmaker güncellemesi: {row["b_time"]}')
+            st.write(f'Teorik getiri: **%{row["return"]:.2f}** · fiyat zaman farkı: {row["gap"]:.1f} sn')
+            st.warning("Yalnızca kâğıt üstü analiz. Zaman damgaları aynı anda fiyat kabul edildiğini kanıtlamaz; bahis için kullanmayın.")
 
-with st.expander("API kota bilgisi"):
-    for q in quota:
-        st.write(f"{q[0]} — kalan: {q[1]}, kullanılan: {q[2]}, veri çekim zamanı: {q[3]}")
+with st.expander("Kapsam ve güvenlik"):
+    st.write("Sporlar OddsPapi /v4/sports kataloğundan otomatik alınır. Yalnızca iki sonuçlu, maç sonucu (moneyline/winner) piyasaları taranır; beraberlik içeren üç sonuçlu 1X2 piyasaları ve oyuncu bahisleri dışarıda bırakılır.")
+    st.write("Operatörler sadece operator_allowlist.json dosyasındaki üç listenin kesişimindeyse değerlendirilir. Feed'de görünmek Hollanda'da veya fiziksel bulunduğun başka bir ülkede lisans/hesap uygunluğu anlamına gelmez.")
+    st.write("OddsPapi v4 istekleri kota tüketir. Veriler önbelleğe alınır; tarama başına oranı istenecek maç sayısı sınırlandırılır. Canlı/gerçek zamanlı akış v4'te yoktur; v4 polling API'sidir.")
 
-with st.expander("Operatör uygunluğu — güvenlik kapısı"):
-    st.write("Allowlist varsayılan olarak boştur. Bir operatör ancak operator_allowlist.json içindeki allowed_bookmakers, eligibility_verified ve settlement_verified listelerinin üçünde de bulunuyorsa taranır. Fiziksel bulunduğun ülkedeki güncel lisansı, kendi hesabının uygunluğunu ve aynı h2h sonuçlandırma kurallarını ayrıca doğrulamadan operatör ekleme. Hollanda'da ikamet etmek, Belçika'dayken otomatik uygunluk sağlamaz.")
-
-st.caption("Veri kaynağı: The Odds API v4. API verisi bookmaker fiyatlarının kaynakta güncellendiği zamanı verir; tek başına aynı anda bahis kabul edildiğini kanıtlamaz.")
+st.caption("Veri kaynağı: OddsPapi v4. Fiyatın bookmakerChangedAt zamanı ve API'nin changedAt gözlem zamanı ayrı tutulur.")

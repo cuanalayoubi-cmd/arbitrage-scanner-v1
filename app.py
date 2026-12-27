@@ -163,7 +163,7 @@ with st.sidebar:
         options = categories[cat]
         if options:
             chosen = st.multiselect(f"{cat} ligleri", options,
-                                    default=options[:1], format_func=lambda x: x.get("title", x["key"]),
+                                    default=options, format_func=lambda x: x.get("title", x["key"]),
                                     key=f"select_{cat}")
             selected_keys.extend([x["key"] for x in chosen])
         else:

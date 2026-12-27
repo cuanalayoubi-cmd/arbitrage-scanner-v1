@@ -266,6 +266,51 @@ if errors:
         for err in errors:
             st.write(err)
 
+def send_telegram_alerts(found_rows):
+    """Send each qualifying paper-only opportunity once per Streamlit session."""
+    token = get_secret("TELEGRAM_BOT_TOKEN")
+    chat_id = get_secret("TELEGRAM_CHAT_ID")
+    if not token or not chat_id or not found_rows:
+        return
+    if "telegram_sent_keys" not in st.session_state:
+        st.session_state.telegram_sent_keys = set()
+    for row in found_rows:
+        key = "|".join([
+            str(row.get("event", "")), str(row.get("market", "")),
+            str(row.get("a_book", "")), str(row.get("a_price", "")),
+            str(row.get("b_book", "")), str(row.get("b_price", "")),
+            str(row.get("a_time", "")), str(row.get("b_time", ""))
+        ])
+        if key in st.session_state.telegram_sent_keys:
+            continue
+        message = (
+            "📊 PAPER-ONLY ARBITRAJ UYARISI\\n"
+            f'{row["event"]} · {row["sport"]}\\n'
+            f'{row["a_name"]}: {row["a_price"]:.3f} — {row["a_book"]}\\n'
+            f'{row["b_name"]}: {row["b_price"]:.3f} — {row["b_book"]}\\n'
+            f'Teorik getiri: %{row["return"]:.2f}\\n'
+            f'Fiyat güncelleme farkı: {row["gap"]:.1f} sn\\n'
+            "Yalnızca kâğıt üstü sinyal; fiyatların hesabında kabul edileceği garanti değildir."
+        )
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": message},
+                timeout=15
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("ok"):
+                st.session_state.telegram_sent_keys.add(key)
+            else:
+                st.warning("Telegram bildirimi gönderilemedi: Telegram API yanıtı başarısız.")
+        except Exception as exc:
+            st.warning(f"Telegram bildirimi gönderilemedi: {exc}")
+
+# Telegram bildirimleri yalnızca operatör ve piyasa güvenlik kontrollerini geçen
+# kâğıt üstü adaylar bulunduğunda gönderilir.
+send_telegram_alerts(rows)
+
 def show_fixture_list(items, empty_message):
     if not items:
         st.info(empty_message)

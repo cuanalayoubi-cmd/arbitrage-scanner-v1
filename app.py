@@ -67,9 +67,9 @@ def fetch_markets(_key, sport_id):
     return api_get("markets", {"sportId": int(sport_id), "language": "en"})
 
 @st.cache_data(ttl=10*60, show_spinner=False)
-def fetch_fixtures(_key, sport_id, start_iso, end_iso):
+def fetch_fixtures(_key, sport_id, start_iso, end_iso, status_id):
     return api_get("fixtures", {"sportId": int(sport_id), "from": start_iso,
-                                "to": end_iso, "statusId": 0, "hasOdds": "true",
+                                "to": end_iso, "statusId": int(status_id),
                                 "language": "en"})
 
 @st.cache_data(ttl=POLL_MINUTES*60, show_spinner=False)
@@ -206,23 +206,33 @@ if not selected_labels:
 now = datetime.now(timezone.utc)
 start_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 end_iso = (now + timedelta(hours=hours_ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
-fixtures_to_check = []
+live_from = (now - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+live_to = (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+upcoming_fixtures, live_fixtures = [], []
 errors = []
-with st.spinner("Seçilen sporların maçları alınıyor..."):
-    for label in selected_labels:
+with st.spinner("Seçilen sporların canlı ve yaklaşan maçları alınıyor..."):
+    for idx, label in enumerate(selected_labels):
         sport = sport_by_name[label]
         try:
-            fs = fetch_fixtures(API_KEY, sport["sportId"], start_iso, end_iso)
-            if isinstance(fs, dict):
-                fs = fs.get("fixtures", [])
-            for f in fs or []:
-                if f.get("hasOdds") and int(f.get("statusId", -1)) == 0:
-                    f["sportName"] = sport.get("sportName", "")
-                    fixtures_to_check.append(f)
+            upcoming = fetch_fixtures(API_KEY, sport["sportId"], start_iso, end_iso, 0)
+            if isinstance(upcoming, dict):
+                upcoming = upcoming.get("fixtures", [])
+            live = fetch_fixtures(API_KEY, sport["sportId"], live_from, live_to, 1)
+            if isinstance(live, dict):
+                live = live.get("fixtures", [])
+            for f in upcoming or []:
+                f["sportName"] = sport.get("sportName", "")
+                upcoming_fixtures.append(f)
+            for f in live or []:
+                f["sportName"] = sport.get("sportName", "")
+                live_fixtures.append(f)
         except Exception as exc:
             errors.append(f'{sport.get("sportName")}: {exc}')
+        if idx < len(selected_labels) - 1:
+            time.sleep(0.55)
 
-# Keep the closest fixtures first and cap requests to control the account quota.
+# Only upcoming fixtures with odds are eligible for the paper-only odds scan.
+fixtures_to_check = [f for f in upcoming_fixtures if f.get("hasOdds")]
 fixtures_to_check.sort(key=lambda f: f.get("startTime", ""))
 limited = []
 counts = {}
@@ -232,7 +242,7 @@ for f in fixtures_to_check:
         limited.append(f)
         counts[sid] = counts.get(sid, 0) + 1
 
-st.caption(f"OddsPapi'den bulunan maç: {len(fixtures_to_check)} • Bu taramada oranı istenecek maç: {len(limited)} (üst sınır {MAX_FIXTURES})")
+st.caption(f"Canlı maç: {len(live_fixtures)} • Yaklaşan maç: {len(upcoming_fixtures)} • Oran kontrolü yapılacak maç: {len(limited)} (üst sınır {MAX_FIXTURES})")
 rows = []
 progress = st.progress(0) if limited else None
 for i, fixture in enumerate(limited):
@@ -255,7 +265,45 @@ if errors:
         for err in errors:
             st.write(err)
 
-st.subheader("Arbitraj tarama sonuçları")
+def show_fixture_list(items, empty_message):
+    if not items:
+        st.info(empty_message)
+        return
+    sorted_items = sorted(items, key=lambda x: x.get("startTime", ""))
+    for fixture in sorted_items[:100]:
+        home = fixture.get("participant1Name", "TBD")
+        away = fixture.get("participant2Name", "TBD")
+        when = fixture.get("startTime", "")
+        try:
+            parsed = parse_dt(when)
+            local_time = parsed.astimezone().strftime("%d.%m.%Y %H:%M") if parsed else when
+        except Exception:
+            local_time = when
+        status = fixture.get("statusName", "Canlı" if int(fixture.get("statusId", 0)) == 1 else "Yaklaşan")
+        odds_tag = " • Oran mevcut" if fixture.get("hasOdds") else " • Oran verisi yok"
+        with st.container(border=True):
+            st.markdown(f'**{home} – {away}**')
+            st.caption(f'{fixture.get("sportName", "Spor")} · {fixture.get("tournamentName", "")}')
+            st.write(f'{status} · {local_time}{odds_tag}')
+
+st.subheader("Ana sayfa")
+home_tab, live_tab, upcoming_tab, arb_tab = st.tabs(["Genel Bakış", "🔴 Canlı Maçlar", "📅 Yaklaşan Maçlar", "📊 Arbitraj"])
+with home_tab:
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Canlı maç", len(live_fixtures))
+    m2.metric("Yaklaşan maç", len(upcoming_fixtures))
+    m3.metric("Spor", len(selected_labels))
+    st.markdown("#### Şu anda canlı")
+    show_fixture_list(live_fixtures[:8], "Seçili sporlarda şu anda canlı maç bulunamadı.")
+    st.markdown("#### Sıradaki maçlar")
+    show_fixture_list(upcoming_fixtures[:8], "Seçili sporlarda yaklaşan maç bulunamadı.")
+with live_tab:
+    show_fixture_list(live_fixtures, "Şu anda seçili sporlarda canlı maç bulunamadı.")
+with upcoming_tab:
+    show_fixture_list(upcoming_fixtures, "Seçili sporlarda yaklaşan maç bulunamadı.")
+with arb_tab:
+    st.caption("Yalnızca kâğıt üstü; yasal uygunluk ve sonuçlandırma kontrolleri olmadan işlem yapılmaz.")
+    st.subheader("Arbitraj tarama sonuçları")
 if not rows:
     st.info("Bu taramada %1 veya üzeri, taze ve iki taraflı piyasa koşullarını karşılayan bir eşleşme bulunamadı. Operatör listesi boşsa sonuçlar bilerek gösterilmez.")
 else:

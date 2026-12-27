@@ -13,6 +13,7 @@ POLL_SECONDS = int(os.getenv("API_POLL_SECONDS", "1800"))  # provider polling; N
 UI_REFRESH_MS = 30_000
 MIN_ARB = float(os.getenv("MIN_ARB_PERCENT", "1.0"))
 MAX_UPDATE_GAP = int(os.getenv("MAX_BOOKMAKER_UPDATE_GAP_SECONDS", "30"))
+MAX_ODDS_AGE = int(os.getenv("MAX_ODDS_AGE_SECONDS", "180"))
 
 st.set_page_config(page_title="Arbitrage Scanner v1", page_icon="📊", layout="wide")
 st_autorefresh(interval=UI_REFRESH_MS, key="ui_refresh")
@@ -22,11 +23,13 @@ def load_allowlist():
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        return {"allowed_bookmakers": [], "settlement_verified": []}
+        return {"allowed_bookmakers": [], "eligibility_verified": [], "settlement_verified": []}
 
 ALLOW = load_allowlist()
 ALLOWED = {x.lower() for x in ALLOW.get("allowed_bookmakers", [])}
+ELIGIBILITY_VERIFIED = {x.lower() for x in ALLOW.get("eligibility_verified", [])}
 SETTLEMENT_VERIFIED = {x.lower() for x in ALLOW.get("settlement_verified", [])}
+PRECHECKED_BOOKMAKERS = ALLOWED & ELIGIBILITY_VERIFIED & SETTLEMENT_VERIFIED
 
 @st.cache_data(ttl=12*60*60, show_spinner=False)
 def fetch_sports(api_key):
@@ -58,6 +61,8 @@ def find_candidates(events, sport_key):
         outcomes = {}
         for bm in ev.get("bookmakers", []):
             bm_key = str(bm.get("key", "")).lower()
+            if not bm_key or bm_key not in PRECHECKED_BOOKMAKERS:
+                continue
             bm_title = bm.get("title", bm_key)
             for market in bm.get("markets", []):
                 if market.get("key") != "h2h":
@@ -108,10 +113,21 @@ def find_candidates(events, sport_key):
                 gap = abs((da-db).total_seconds())
             except Exception:
                 pass
-        fresh_pair = gap is not None and gap <= MAX_UPDATE_GAP
-        both_allowed = best_a["bookmaker_key"] in ALLOWED and best_b["bookmaker_key"] in ALLOWED
-        settlement_ok = best_a["bookmaker_key"] in SETTLEMENT_VERIFIED and best_b["bookmaker_key"] in SETTLEMENT_VERIFIED
-        verified = fresh_pair and both_allowed and settlement_ok
+        now_utc = datetime.now(timezone.utc)
+        ages = []
+        for stamp in (ta, tb):
+            try:
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                ages.append(max(0.0, (now_utc - dt).total_seconds()))
+            except Exception:
+                ages.append(float("inf"))
+        fresh_pair = (gap is not None and gap <= MAX_UPDATE_GAP
+                      and all(age <= MAX_ODDS_AGE for age in ages))
+        both_prechecked = (best_a["bookmaker_key"] in PRECHECKED_BOOKMAKERS
+                           and best_b["bookmaker_key"] in PRECHECKED_BOOKMAKERS)
+        verified = fresh_pair and both_prechecked
+        if not verified:
+            continue
         rows.append({
             "sport_key": sport_key, "event": f'{ev.get("home_team","")} vs {ev.get("away_team","")}',
             "commence_time": ev.get("commence_time", ""),
@@ -120,7 +136,7 @@ def find_candidates(events, sport_key):
             "outcome_b": b, "odd_b": best_b["price"], "book_b": best_b["bookmaker"],
             "key_b": best_b["bookmaker_key"], "time_b": tb or "missing",
             "update_gap": gap, "return": ret, "verified": verified,
-            "status": "VERIFIED PAPER CANDIDATE" if verified else "UNVERIFIED — NOT ACTIONABLE"
+            "status": "PRECHECKS PASSED — PAPER ONLY, NOT ACTIONABLE"
         })
     return rows
 
@@ -146,12 +162,13 @@ except Exception as e:
 
 basketball = [s for s in sports if s.get("active") and s.get("group","").lower() == "basketball" and not s.get("has_outrights")]
 tennis = [s for s in sports if s.get("active") and s.get("group","").lower() == "tennis" and not s.get("has_outrights")]
-# API provider coverage is discovered dynamically; do not invent unsupported keys.
+darts = [s for s in sports if s.get("active") and "darts" in " ".join([s.get("group",""),s.get("title",""),s.get("key","")]).lower() and not s.get("has_outrights")]
+table_tennis = [s for s in sports if s.get("active") and ("table tennis" in " ".join([s.get("group",""),s.get("title",""),s.get("key","")]).lower() or "table_tennis" in s.get("key","").lower()) and not s.get("has_outrights")]
 categories = {
     "Basketball": basketball,
     "Tennis": tennis,
-    "Darts": [],
-    "Table tennis": []
+    "Darts": darts,
+    "Table tennis": table_tennis
 }
 
 with st.sidebar:
@@ -168,8 +185,12 @@ with st.sidebar:
             selected_keys.extend([x["key"] for x in chosen])
         else:
             st.caption(f"{cat}: Bu sağlayıcının mevcut resmî spor kataloğunda listelenmiyor.")
-    st.caption(f"API bölgesi: {REGION.upper()} • Market: h2h")
-    st.caption("Sağlayıcı verisi önbelleğe alınır; arayüz 30 saniyede yenilenir.")
+    st.caption(f"API veri bölgesi: {REGION.upper()} • Market: h2h")
+    st.caption("Veri bölgesi, Hollanda'da lisans veya fiziksel konum uygunluğunu kanıtlamaz.")
+    st.caption(f"Yalnızca üç manuel izin listesindeki operatörler taranır. Azami oran yaşı: {MAX_ODDS_AGE} saniye.")
+    if st.button("Oranları şimdi yenile"):
+        fetch_odds.clear()
+        st.rerun()
 
 st.subheader("Veri kapsamı")
 scope_cols = st.columns(4)
@@ -209,14 +230,14 @@ else:
             st.write(f"{row['outcome_a']}: **{row['odd_a']:.3f}** — {row['book_a']}  |  güncelleme: {row['time_a']}")
             st.write(f"{row['outcome_b']}: **{row['odd_b']:.3f}** — {row['book_b']}  |  güncelleme: {row['time_b']}")
             st.write(f"Teorik getiri: **{row['return']:.2f}%**  |  iki fiyat arası güncelleme farkı: {row['update_gap'] if row['update_gap'] is not None else 'bilinmiyor'} sn")
-            st.error(row["status"])
-            st.caption("Actionable durumuna yükseltilmez: operatör lisansı/konum uygunluğu ve market sonuçlandırma kuralları ayrıca insan tarafından doğrulanmalıdır. API zaman damgası eşzamanlı yürütülebilirliği garanti etmez.")
+            st.warning(row["status"])
+            st.caption("Bu yalnızca ön kontrolleri geçen kâğıt üstü bir eşleşmedir. API zaman damgaları aynı anda fiyat kabul edildiğini kanıtlamaz; canlı hesap erişimi, konum uygunluğu ve kurallar ayrıca doğrulanmalıdır. Bahis için kullanmayın.")
 
 with st.expander("API kota bilgisi"):
     for q in quota:
         st.write(f"{q[0]} — kalan: {q[1]}, kullanılan: {q[2]}, veri çekim zamanı: {q[3]}")
 
 with st.expander("Operatör uygunluğu — güvenlik kapısı"):
-    st.write("Varsayılan allowlist boştur. `operator_allowlist.json` içine yalnızca bulunduğun konumda yasal ve hesabınla kullanılabilirliği ayrıca doğruladığın bookmaker key'lerini ekle. Ayrıca her iki operatörün aynı h2h sonuçlandırma kurallarını kontrol et. Bu prototip bunları otomatik doğrulayamaz.")
+    st.write("Allowlist varsayılan olarak boştur. Bir operatör ancak operator_allowlist.json içindeki allowed_bookmakers, eligibility_verified ve settlement_verified listelerinin üçünde de bulunuyorsa taranır. Fiziksel bulunduğun ülkedeki güncel lisansı, kendi hesabının uygunluğunu ve aynı h2h sonuçlandırma kurallarını ayrıca doğrulamadan operatör ekleme. Hollanda'da ikamet etmek, Belçika'dayken otomatik uygunluk sağlamaz.")
 
 st.caption("Veri kaynağı: The Odds API v4. API verisi bookmaker fiyatlarının kaynakta güncellendiği zamanı verir; tek başına aynı anda bahis kabul edildiğini kanıtlamaz.")

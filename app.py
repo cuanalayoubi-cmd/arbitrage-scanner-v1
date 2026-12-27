@@ -171,6 +171,39 @@ def candidate_rows(fixture, markets_catalogue):
 
 st.title("📊 Arbitrage Scanner")
 st.caption("OddsPapi v4 • Paper-only • Maç kazananı (iki sonuçlu) • Otomatik spor kataloğu")
+
+# Telegram setup helper: user starts the bot, then this button discovers their private chat ID.
+with st.sidebar.expander("📲 Telegram bildirim kurulumu", expanded=False):
+    tg_token = get_secret("TELEGRAM_BOT_TOKEN")
+    tg_chat = get_secret("TELEGRAM_CHAT_ID")
+    if not tg_token:
+        st.info("Önce Streamlit Secrets bölümüne TELEGRAM_BOT_TOKEN ekle.")
+    else:
+        st.caption("Telegram botunda Start'a basıp /start mesajı gönderdiysen sohbetini bulabiliriz.")
+        if st.button("Telegram sohbet numaramı bul"):
+            try:
+                tg_response = requests.get(
+                    f"https://api.telegram.org/bot{tg_token}/getUpdates", timeout=15
+                )
+                tg_response.raise_for_status()
+                updates = tg_response.json()
+                chats = {}
+                for update in updates.get("result", []):
+                    msg = update.get("message") or update.get("edited_message")
+                    if msg and msg.get("chat", {}).get("type") == "private":
+                        chat = msg["chat"]
+                        chats[str(chat["id"])] = chat.get("first_name", "Telegram kullanıcısı")
+                if chats:
+                    found_chat_id = list(chats.keys())[-1]
+                    st.success("Sohbet bulundu. Bu numarayı Streamlit Secrets'e ekle:")
+                    st.code(f'TELEGRAM_CHAT_ID = "{found_chat_id}"')
+                else:
+                    st.warning("Henüz sohbet bulunamadı. Telegram'da botuna gir, Start'a bas ve /start gönder; sonra tekrar dene.")
+            except Exception as exc:
+                st.error(f"Telegram bağlantısı kontrol edilemedi: {exc}")
+    if tg_chat:
+        st.success("Telegram sohbet numarası kayıtlı.")
+
 st.warning("Bu araç yalnızca araştırma prototipidir. Bahis yapmaz. Oran akışı, operatörün bulunduğun ülkede yasal olduğunu veya fiyatın hesabında kabul edileceğini kanıtlamaz.")
 if not APPROVED:
     st.info("Operatör güvenlik listeleri şu anda boş. Bu nedenle oranlar alınsa bile arbitraj adayı gösterilmeyecek. Yalnızca gerçek konum ve hesap uygunluğu ile aynı sonuçlandırma kuralları doğrulanmış operatörler eklenebilir.")
